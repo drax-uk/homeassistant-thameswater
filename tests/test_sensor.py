@@ -186,6 +186,24 @@ def _reading(day: date, hour: int, litres: float) -> StatisticData:
 
 
 class TestPriceReadings:
+    def test_a_day_of_hours_carries_a_day_of_fixed_charges(self) -> None:
+        """£365 a year of fixed charges is £1 a day, spread over its hours."""
+        tariff = Tariff(
+            clean_water_rate_per_m3=1.0,
+            wastewater_rate_per_m3=1.0,
+            water_fixed_per_year=146.0,
+            wastewater_fixed_per_year=219.0,
+            effective_date=date(2026, 4, 1),
+        )
+        day = date(2026, 10, 1)
+        readings = [_reading(day, hour, 100 if hour == 7 else 0) for hour in range(24)]
+
+        rows = _price_readings(readings, tariff, None, 0.0)
+
+        assert rows[0]["state"] == round(1 / 24, 4)
+        assert rows[7]["state"] == round(0.2 + 1 / 24, 4)
+        assert rows[-1]["sum"] == 1.2
+
     def test_prices_at_the_unit_rate_and_accumulates(self) -> None:
         rows = _price_readings(
             [_reading(date(2026, 10, 1), 0, 100), _reading(date(2026, 10, 1), 1, 50)],
