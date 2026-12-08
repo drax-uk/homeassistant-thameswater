@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import logging
 import threading
 from zoneinfo import ZoneInfo
@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from thameswaterapi import (
     Account,
     AuthenticationError,
+    Line,
     MeterUsage,
     Tariff,
     TariffError,
@@ -72,6 +73,12 @@ COST_STATISTIC_ID = f"{DOMAIN}:thameswater_consumption_cost"
 # from. Readings lag by about three days.
 INITIAL_HISTORY = timedelta(days=6)
 
+# Each refresh fetches again from this long before the newest stored day, as
+# Thames Water publishes a day in pieces and fills gaps in later.
+REFETCH_HISTORY = timedelta(days=7)
+
+QUARTER_HOUR = timedelta(minutes=15)
+
 LONDON_TZ = ZoneInfo("Europe/London")
 
 
@@ -129,25 +136,143 @@ def get_unique_id(meter_id: str) -> str:
     return f"water_usage_{meter_id}"
 
 
-def _generate_hourly_statistics_from_meter_usage(
-    start: date, meter_usage: MeterUsage, running_total: float = 0.0
-) -> list[StatisticData]:
-    """Convert hourly meter usage lines into StatisticData entries.
+def _label_runs(lines: list[Line]) -> list[list[Line]]:
+    """Group consecutive lines that carry the same label."""
+    runs: list[list[Line]] = []
+    for line in lines:
+        if runs and runs[-1][0].Label.strip() == line.Label.strip():
+            runs[-1].append(line)
+        else:
+            runs.append([line])
+    return runs
 
-    Thames Water labels each line with the hour it ended on, so the hour
-    those litres were used in starts an hour before the label.
+
+def _is_quarter_hourly(runs: list[list[Line]]) -> bool:
+    """Whether each hour's label comes four times, once per quarter hour.
+
+    Meters that report every 15 minutes answer the hourly request with four
+    lines per hour label. One line per label is an hourly meter; the autumn
+    day's repeated 1:00 is not enough to tip the average.
     """
+    return bool(runs) and sum(len(run) for run in runs) >= 2.5 * len(runs)
+
+
+def _quarter_hour_usage(
+    day: date, runs: list[list[Line]], not_before: datetime
+) -> dict[datetime, float]:
+    """Return the litres in each quarter hour of a response, by UTC start.
+
+    The k-th line of an hour's label is the quarter hour that ended k*15
+    minutes after it, so the first line of 7:00 is 6:45-7:00, and the
+    quarter that ends 7:00-8:00 is the first line of 8:00. Read on every line
+    of a label is the register at that hour, and the usages reconcile with
+    it only this way round.
+
+    The day advances when a run of 0:00 lines starts, not on each line, so a
+    window of several days is dated right too. A day's first line is the
+    quarter before its midnight, which completes the day before's last hour;
+    before the first day fetched, that hour would be written with only one
+    quarter in it, so quarters before `not_before` are dropped.
+    """
+    cursor = day
+    quarters: dict[datetime, float] = {}
+    for index, run in enumerate(runs):
+        hour = _parse_label(run[0].Label)
+        if index > 0 and hour == time.min:
+            cursor += timedelta(days=1)
+        # Arithmetic in UTC keeps the autumn day's eight 1:00 lines an hour
+        # apart, as the clocks went back between them.
+        labelled = datetime.combine(cursor, hour, LONDON_TZ).astimezone(UTC)
+        for position, line in enumerate(run):
+            starts = labelled + QUARTER_HOUR * (position - 1)
+            if starts >= not_before:
+                quarters[starts] = line.Usage
+    return quarters
+
+
+def _hour_usage(
+    day: date, lines: list[Line], not_before: datetime
+) -> dict[datetime, float]:
+    """Return the litres in each interval of one response, by UTC start.
+
+    Intervals are quarter hours for meters reporting every 15 minutes and
+    hours otherwise. Hourly lines are labelled with the hour they ended on,
+    so those litres were used in the hour before the label.
+    """
+    runs = _label_runs(lines)
+    if _is_quarter_hourly(runs):
+        return _quarter_hour_usage(day, runs, not_before)
+    return {
+        (measurement.hour_start - timedelta(hours=1)).astimezone(UTC): (
+            measurement.usage
+        )
+        for measurement in meter_usage_lines_to_timeseries(day, lines)
+    }
+
+
+def _generate_hourly_statistics(
+    days: list[tuple[date, MeterUsage]], running_total: float = 0.0
+) -> list[StatisticData]:
+    """Convert each day's usage response into one row per hour.
+
+    Every response is dated by the day it was requested for. An interval
+    that two responses both carry, such as the quarter hour either side of
+    midnight, is counted once.
+    """
+    intervals: dict[datetime, float] = {}
+    ordered = sorted(days, key=lambda fetched: fetched[0])
+    if ordered:
+        not_before = datetime.combine(ordered[0][0], time.min, LONDON_TZ)
+    for day, meter_usage in ordered:
+        intervals.update(_hour_usage(day, meter_usage.Lines, not_before))
+    hours: dict[datetime, float] = {}
+    for starts, litres in intervals.items():
+        hour = starts.replace(minute=0, second=0, microsecond=0)
+        hours[hour] = hours.get(hour, 0.0) + litres
     stats = []
-    for measurement in meter_usage_lines_to_timeseries(start, meter_usage.Lines):
-        running_total += measurement.usage
+    for hour in sorted(hours):
+        running_total += hours[hour]
         stats.append(
             StatisticData(
-                start=measurement.hour_start - timedelta(hours=1),
-                state=measurement.usage,
+                start=hour.astimezone(LONDON_TZ),
+                state=hours[hour],
                 sum=running_total,
             )
         )
     return stats
+
+
+def _generate_hourly_statistics_from_meter_usage(
+    start: date, meter_usage: MeterUsage, running_total: float = 0.0
+) -> list[StatisticData]:
+    """Convert one response, requested from `start`, into hourly rows."""
+    day = start.date() if isinstance(start, datetime) else start
+    return _generate_hourly_statistics([(day, meter_usage)], running_total)
+
+
+def _parse_label(label: str) -> time:
+    """Parse a line label like '0:00' or '23:00' into a clock time."""
+    return datetime.strptime(label.strip(), "%H:%M").time()  # noqa: DTZ007
+
+
+def _log_raw_lines(day: date, lines: list[Line], chunk: int = 24) -> None:
+    """Log one day's lines as Thames Water sent them, a chunk per record.
+
+    The labels carry no date, so how they are laid out decides which hour
+    each reading lands on; this keeps that visible without a debugger.
+    """
+    for offset in range(0, len(lines), chunk):
+        _LOGGER.debug(
+            "Raw lines for %s, %d-%d: %s",
+            day,
+            offset,
+            min(offset + chunk, len(lines)) - 1,
+            " ".join(
+                f"{line.Label}={line.Usage:g}/{line.Read:g}"
+                f"{'e' if line.IsEstimated else ''}"
+                for line in lines[offset : offset + chunk]
+            ),
+        )
 
 
 def _price_readings(
@@ -317,7 +442,7 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
 
     def _fetch(
         self, start: date, end: date
-    ) -> tuple[MeterUsage | None, Account | None]:
+    ) -> tuple[list[tuple[date, MeterUsage]] | None, Account | None]:
         """Sign in once and fetch the readings and the account (blocking).
 
         The two come from different APIs, so one failing does not cost the other.
@@ -329,15 +454,7 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
                 self._fetching = True
             try:
                 self._client.authenticate()
-                try:
-                    hourly_usage = self._client.get_meter_usage(
-                        self._meter_id, start, end, granularity="H"
-                    )
-                except Exception:
-                    _LOGGER.exception(
-                        "Failed to fetch hourly meter usage from Thames Water"
-                    )
-                    hourly_usage = None
+                hourly_usage = self._fetch_days(start, end) or None
                 try:
                     account = self._client.get_account()
                 except Exception:
@@ -352,6 +469,49 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
                     should_close = self._closed
                 if should_close:
                     self._client.close()
+
+    def _fetch_days(
+        self, start: date, end: date
+    ) -> list[tuple[date, MeterUsage]] | None:
+        """Fetch the usage one day per request, with the day it was asked for.
+
+        A line's label is a clock time with no date. Asking for one day at a
+        time dates every line by its request, and stays under the ~743 lines
+        Thames Water returns at most, which is under eight days for a meter
+        reporting every 15 minutes.
+
+        The running total is carried through every day fetched, so a day
+        missing from the middle would leave the days after it a day's usage
+        short of the rows stored for it. A day that fails twice therefore
+        fails the whole window, to be fetched again next time; a day with no
+        lines yet is only one Thames Water has not published.
+        """
+        days: list[tuple[date, MeterUsage]] = []
+        day = start
+        while day <= end:
+            for attempt in (1, 2):
+                try:
+                    usage = self._client.get_meter_usage(
+                        self._meter_id, day, day, granularity="H"
+                    )
+                except Exception:
+                    if attempt == 2:
+                        _LOGGER.exception(
+                            "Failed to fetch meter usage for %s from Thames "
+                            "Water, so none from %s to %s is written",
+                            day,
+                            start,
+                            end,
+                        )
+                        return None
+                else:
+                    break
+            _LOGGER.debug("%s: %d lines", day, len(usage.Lines))
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _log_raw_lines(day, usage.Lines)
+            days.append((day, usage))
+            day += timedelta(days=1)
+        return days
 
     def _inject_statistics(
         self,
@@ -382,8 +542,9 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
     async def _async_resume_point(self) -> tuple[date, float]:
         """Return the day to resume fetching from, and the total to carry on from.
 
-        Thames Water publishes a day's hours in pieces, so this goes back to the
-        day before the newest stored day, or a short look-back on first setup.
+        Thames Water publishes a day's hours in pieces and fills gaps in later,
+        so this goes back a week before the newest stored day, or a short
+        look-back on first setup.
         """
         last = await get_instance(self.hass).async_add_executor_job(
             get_last_statistics,
@@ -397,7 +558,7 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
         if not rows:
             return datetime.now(LONDON_TZ).date() - INITIAL_HISTORY, 0.0
         newest = dt_util.utc_from_timestamp(rows[0]["start"]).astimezone(LONDON_TZ)
-        since = datetime.combine(newest.date() - timedelta(days=1), time.min, LONDON_TZ)
+        since = datetime.combine(newest.date() - REFETCH_HISTORY, time.min, LONDON_TZ)
         stored = await self._async_stored_statistics(CONSUMPTION_STATISTIC_ID, since)
         first = stored[0]
         day = first["start"].astimezone(LONDON_TZ).date()
@@ -437,13 +598,23 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
         data = replace(self.data or ThamesWaterData(), account=account)
 
         # Hourly statistics
-        if hourly_usage is not None and len(hourly_usage.Lines) > 0:
-            _LOGGER.info("Fetched %d hourly entries", len(hourly_usage.Lines))
-            hourly_stats = _generate_hourly_statistics_from_meter_usage(
-                start, hourly_usage, running_total
+        with_lines = [usage for _, usage in hourly_usage or [] if usage.Lines]
+        hourly_stats = (
+            _generate_hourly_statistics(hourly_usage, running_total)
+            if with_lines
+            else []
+        )
+        if hourly_stats:
+            _LOGGER.info(
+                "Fetched %d lines for %d of %d days from %s to %s",
+                sum(len(usage.Lines) for usage in with_lines),
+                len(with_lines),
+                (end - start).days + 1,
+                start,
+                end,
             )
             data = ThamesWaterData(
-                latest_read=hourly_usage.Lines[-1].Read,
+                latest_read=with_lines[-1].Lines[-1].Read,
                 last_reading_time=hourly_stats[-1]["start"],
                 account=account,
             )
