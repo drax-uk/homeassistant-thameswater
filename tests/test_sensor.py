@@ -28,9 +28,11 @@ from custom_components.thames_water.sensor import (
     CONSUMPTION_STATISTIC_ID,
     COST_STATISTIC_ID,
     INITIAL_HISTORY,
+    REFETCH_HISTORY,
     UPDATE_INTERVAL,
     ThamesWaterCoordinator,
     ThamesWaterSensor,
+    _generate_hourly_statistics,
     _generate_hourly_statistics_from_meter_usage,
     _price_readings,
     _still_in_force,
@@ -56,6 +58,11 @@ def _make_meter_usage(lines: list[Line]) -> MeterUsage:
         IsExtraMonthConsumptionMessage=False,
         Lines=lines,
     )
+
+
+def _one_day(usage: MeterUsage):
+    """Answer a fetch with one response, dated by the first day asked for."""
+    return lambda start, end: ([(start, usage)], None)
 
 
 def _make_line(usage: float, read: float, label: str = "") -> Line:
@@ -164,6 +171,159 @@ class TestGenerateHourlyStatistics:
             datetime(2024, 1, 1, 0, 0, tzinfo=LONDON_TZ),
             datetime(2024, 1, 1, 14, 0, tzinfo=LONDON_TZ),
         ]
+
+
+def _quarter_day(
+    quarters: list[float], before_midnight: float = 0.0, register: float = 1000.0
+) -> list[Line]:
+    """One day as a meter reporting every 15 minutes answers for it.
+
+    `quarters` are the 96 quarter hours of the day from 00:00, and
+    `before_midnight` the 23:45-00:00 quarter of the day before. Each hour's
+    label comes four times; its k-th line is the quarter ending k*15 minutes
+    after the label, and its Read is the register at the label's hour.
+    """
+    assert len(quarters) == 96
+    ending = [before_midnight, *quarters]
+    lines = []
+    for hour in range(24):
+        read = register + sum(quarters[: hour * 4])
+        lines.extend(
+            _make_line(ending[hour * 4 + k], read, f"{hour}:00") for k in range(4)
+        )
+    return lines
+
+
+def _register_at(lines: list[Line], label: str) -> float:
+    return next(line.Read for line in lines if line.Label == label)
+
+
+def _by_hour(stats: list[StatisticData]) -> dict[datetime, float]:
+    return {row["start"]: row["state"] for row in stats}
+
+
+DAY = date(2026, 11, 8)
+
+
+def _at(hour: int, day: date = DAY) -> datetime:
+    return datetime.combine(day, datetime.min.time(), LONDON_TZ).replace(hour=hour)
+
+
+class TestQuarterHourReadings:
+    """Meters that report every 15 minutes send four lines per hour label."""
+
+    QUARTERS = [0.0] * 96
+
+    def _quarters(self, **by_index: float) -> list[float]:
+        quarters = list(self.QUARTERS)
+        for index, litres in by_index.items():
+            quarters[int(index.removeprefix("q"))] = litres
+        return quarters
+
+    def test_the_four_lines_of_an_hour_sum_into_one_row(self) -> None:
+        # 06:00-07:00 is q24..q27: lines two to four of 6:00 and the first
+        # line of 7:00.
+        quarters = self._quarters(q24=3, q25=0, q26=17, q27=13)
+
+        stats = _generate_hourly_statistics(
+            [(DAY, _make_meter_usage(_quarter_day(quarters)))]
+        )
+
+        assert _by_hour(stats)[_at(6)] == 33
+
+    def test_one_row_per_hour_of_the_day_asked_for(self) -> None:
+        """The first line belongs to the day before and is left to that day."""
+        stats = _generate_hourly_statistics(
+            [(DAY, _make_meter_usage(_quarter_day(self.QUARTERS, before_midnight=14)))]
+        )
+
+        assert [row["start"] for row in stats] == [_at(hour) for hour in range(24)]
+        assert sum(row["state"] for row in stats) == 0
+
+    def test_hours_reconcile_with_the_register(self) -> None:
+        """Every hour's litres equal the rise in Read to the next hour's label."""
+        quarters = [float(index % 7) for index in range(96)]
+        next_day = [float(index % 5) for index in range(96)]
+        today = _quarter_day(quarters, register=236_372.0)
+        tomorrow = _quarter_day(
+            next_day,
+            before_midnight=quarters[-1],
+            register=236_372.0 + sum(quarters),
+        )
+
+        stats = _generate_hourly_statistics(
+            [
+                (DAY, _make_meter_usage(today)),
+                (DAY + timedelta(days=1), _make_meter_usage(tomorrow)),
+            ]
+        )
+
+        hours = _by_hour(stats)
+        registers = [_register_at(today, f"{hour}:00") for hour in range(24)]
+        registers.append(_register_at(tomorrow, "0:00"))
+        for hour in range(24):
+            assert hours[_at(hour)] == registers[hour + 1] - registers[hour]
+        assert sum(hours[_at(hour)] for hour in range(24)) == (
+            _register_at(tomorrow, "0:00") - _register_at(today, "0:00")
+        )
+
+    def test_the_last_hour_of_a_day_is_completed_by_the_next_day(self) -> None:
+        today = _quarter_day(self._quarters(q93=1, q94=2, q95=3))
+        tomorrow = _quarter_day(self.QUARTERS, before_midnight=3)
+
+        alone = _generate_hourly_statistics([(DAY, _make_meter_usage(today))])
+        both = _generate_hourly_statistics(
+            [
+                (DAY + timedelta(days=1), _make_meter_usage(tomorrow)),
+                (DAY, _make_meter_usage(today)),
+            ]
+        )
+
+        # 23:00-24:00 is q92-q95: three lines of 23:00, and q95 is the next
+        # day's first line.
+        assert _by_hour(alone)[_at(23)] == 3
+        assert _by_hour(both)[_at(23)] == 6
+
+    def test_corrections_cancel_out(self) -> None:
+        quarters = self._quarters(q48=19, q49=-19, q50=19, q51=11)
+
+        stats = _generate_hourly_statistics(
+            [(DAY, _make_meter_usage(_quarter_day(quarters)))]
+        )
+
+        # q48-q51 are 12:00-13:00: 19, -19, 19 and 11.
+        assert _by_hour(stats)[_at(12)] == 30
+
+    def test_a_window_of_several_days_is_dated_by_runs_not_lines(self) -> None:
+        """Four 0:00 lines start one day, not four."""
+        days = [
+            _quarter_day(self._quarters(q40=float(day + 1))) for day in range(3)
+        ]
+
+        stats = _generate_hourly_statistics(
+            [(DAY, _make_meter_usage([line for lines in days for line in lines]))]
+        )
+
+        assert stats[-1]["start"] == _at(23, DAY + timedelta(days=2))
+        assert {start: litres for start, litres in _by_hour(stats).items() if litres} == {
+            _at(10, DAY + timedelta(days=offset)): float(offset + 1)
+            for offset in range(3)
+        }
+
+    def test_the_autumn_day_keeps_its_two_one_oclock_hours(self) -> None:
+        """The clocks go back at 2:00 BST, so 1:00 comes twice: eight lines."""
+        autumn = date(2026, 10, 25)
+        lines = []
+        for hour, count in [(0, 4), (1, 8), (2, 4)]:
+            lines.extend(_make_line(1.0, 0.0, f"{hour}:00") for _ in range(count))
+
+        stats = _generate_hourly_statistics([(autumn, _make_meter_usage(lines))])
+
+        # 00:00 BST is 23:00 UTC; the second 1:00 is 01:00 GMT, an hour after
+        # the first. Every quarter but the one before midnight is kept.
+        utc = ZoneInfo("UTC")
+        assert [row["start"].astimezone(utc).hour for row in stats] == [23, 0, 1, 2]
+        assert [row["state"] for row in stats] == [4, 4, 4, 3]
 
 
 def _tariff(effective: date = date(2026, 4, 1)) -> Tariff:
@@ -412,9 +572,17 @@ class TestUpdateWritesCost:
         coordinator = _make_coordinator(_tariff())
 
         def fake_fetch(start, end):
-            return _make_meter_usage(
-                [_make_line(100.0, 500.0, "0:00"), _make_line(50.0, 550.0, "1:00")]
-            ), None
+            return [
+                (
+                    start,
+                    _make_meter_usage(
+                        [
+                            _make_line(100.0, 500.0, "0:00"),
+                            _make_line(50.0, 550.0, "1:00"),
+                        ]
+                    ),
+                )
+            ], None
 
         with (
             _recorder(None, []),
@@ -553,7 +721,10 @@ class TestUpdate:
             await coordinator._async_update_data()
 
         calls = client.get_meter_usage.call_args_list
-        assert [call.kwargs["granularity"] for call in calls] == ["H"]
+        assert {call.kwargs["granularity"] for call in calls} == {"H"}
+        # One day per request, every day of the window.
+        assert all(call.args[1] == call.args[2] for call in calls)
+        assert len(calls) == INITIAL_HISTORY.days + 1
         assert [call.args[0] for call in inject.call_args_list] == [
             "thames_water:thameswater_consumption_hourly",
             "thames_water:thameswater_consumption",
@@ -578,7 +749,7 @@ class TestUpdate:
 
         coordinator.hass.async_add_executor_job = slow_executor_job
         with (
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(coordinator, "_fetch", side_effect=_one_day(usage)),
             patch.object(coordinator, "_inject_statistics"),
         ):
             refreshes = [
@@ -665,13 +836,18 @@ class TestUpdate:
 
         def fake_fetch(start, end):
             captured["start"] = start
-            return _make_meter_usage(
-                [
-                    _make_line(1.0, 100.0, "1:00"),
-                    _make_line(2.0, 102.0, "2:00"),
-                    _make_line(3.0, 105.0, "3:00"),
-                ]
-            ), None
+            return [
+                (
+                    start,
+                    _make_meter_usage(
+                        [
+                            _make_line(1.0, 100.0, "1:00"),
+                            _make_line(2.0, 102.0, "2:00"),
+                            _make_line(3.0, 105.0, "3:00"),
+                        ]
+                    ),
+                )
+            ], None
 
         with (
             patch.object(coordinator, "_fetch", side_effect=fake_fetch),
@@ -693,11 +869,45 @@ class TestUpdate:
             ).isoformat(),
         }
 
+    async def test_each_day_is_asked_for_on_its_own_and_dated_by_it(self) -> None:
+        """A failing day costs only itself; the others land on their own day."""
+        coordinator = _make_coordinator()
+        first, failing, last = (DAY + timedelta(days=offset) for offset in range(3))
+        litres = {first: 5.0, last: 7.0}
+
+        def get_meter_usage(meter, start, end, granularity):
+            assert start == end
+            if start == failing:
+                raise OSError("connection reset")
+            return _make_meter_usage(
+                _quarter_day(
+                    [litres[start] if index == 40 else 0.0 for index in range(96)]
+                )
+            )
+
+        with patch.object(coordinator, "_client") as client:
+            client.get_meter_usage.side_effect = get_meter_usage
+            fetched, _ = coordinator._fetch(first, last)
+
+        assert [call.args[1] for call in client.get_meter_usage.call_args_list] == [
+            first,
+            failing,
+            last,
+        ]
+        assert [day for day, _ in fetched] == [first, last]
+        stats = _generate_hourly_statistics(fetched)
+        assert {row["start"]: row["state"] for row in stats if row["state"]} == {
+            _at(10, first): 5.0,
+            _at(10, last): 7.0,
+        }
+        assert stats[-1]["sum"] == 12.0
+
     async def test_a_refresh_with_nothing_new_keeps_the_last_reading(self) -> None:
         coordinator = _make_coordinator()
+        day = date(2026, 10, 20)
         fetched = [
-            (_make_meter_usage([_make_line(1.0, 100.0, "0:00")]), None),
-            (_make_meter_usage([]), None),
+            ([(day, _make_meter_usage([_make_line(1.0, 100.0, "0:00")]))], None),
+            ([(day, _make_meter_usage([]))], None),
             (None, None),
         ]
 
@@ -720,7 +930,7 @@ class TestResume:
 
         def fake_fetch(start, end):
             captured["start"], captured["end"] = start, end
-            return _make_meter_usage([_make_line(1.0, 1.0, "0:00")]), None
+            return [(start, _make_meter_usage([_make_line(1.0, 1.0, "0:00")]))], None
 
         with (
             _recorder_with_newest(newest, earlier=earlier),
@@ -746,6 +956,22 @@ class TestResume:
 
         assert window["start"] == date(2026, 10, 19)
         assert window["end"] == datetime.now(LONDON_TZ).date()
+
+    async def test_goes_back_a_week_to_pick_up_late_and_corrected_hours(
+        self,
+    ) -> None:
+        newest = datetime(2026, 10, 20, 13, tzinfo=LONDON_TZ)
+        earlier = [
+            {
+                "start": datetime(2026, 10, day, 5, tzinfo=LONDON_TZ).timestamp(),
+                "state": 1.0,
+                "sum": float(day),
+            }
+            for day in (11, 12, 13, 14)
+        ]
+        window = await self._fetch_window(newest, earlier)
+
+        assert window["start"] == newest.date() - REFETCH_HISTORY
 
     async def test_starts_on_the_newest_day_if_the_day_before_has_nothing(
         self,
@@ -774,7 +1000,7 @@ class TestResume:
         )
         with (
             _recorder_with_newest(datetime(2026, 10, 20, 5, tzinfo=LONDON_TZ)),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(coordinator, "_fetch", side_effect=_one_day(usage)),
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -797,7 +1023,7 @@ class TestResume:
         )
         with (
             _recorder_with_newest(newest, total, earlier=earlier),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(coordinator, "_fetch", side_effect=_one_day(usage)),
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -859,7 +1085,7 @@ class TestImportChosenAtSetup:
         )
         with (
             _recorder_with_newest(newest, 300.0, newest_usage, earlier),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)) as fetch,
+            patch.object(coordinator, "_fetch", side_effect=_one_day(usage)) as fetch,
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -1055,13 +1281,15 @@ class TestSetup:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
 
-        assert client.get_meter_usage.call_args.args[1] == date(2026, 1, 1)
+        assert client.get_meter_usage.call_args_list[0].args[1] == date(2026, 1, 1)
         assert "import_from" not in entry.data
+        imported = client.get_meter_usage.call_count
 
         async_fire_time_changed(hass, dt_util.utcnow() + UPDATE_INTERVAL)
         await hass.async_block_till_done(wait_background_tasks=True)
 
-        assert client.get_meter_usage.call_args.args[1] != date(2026, 1, 1)
+        later = client.get_meter_usage.call_args_list[imported]
+        assert later.args[1] != date(2026, 1, 1)
 
     async def test_a_rejected_password_asks_for_a_new_one(
         self, hass: HomeAssistant, client: MagicMock
@@ -1093,14 +1321,15 @@ class TestSetup:
                 "sensor", DOMAIN, unique_id, disabled_by=er.RegistryEntryDisabler.USER
             )
         await _setup(hass)
-        assert client.get_meter_usage.call_count == 1
+        first_refresh = client.get_meter_usage.call_count
+        assert first_refresh
 
         async_fire_time_changed(
             hass, dt_util.utcnow() + UPDATE_INTERVAL
         )
         await hass.async_block_till_done(wait_background_tasks=True)
 
-        assert client.get_meter_usage.call_count == 2
+        assert client.get_meter_usage.call_count > first_refresh
 
     async def test_setup_does_not_wait_for_the_first_refresh(
         self, hass: HomeAssistant, client: MagicMock
