@@ -470,30 +470,46 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
                 if should_close:
                     self._client.close()
 
-    def _fetch_days(self, start: date, end: date) -> list[tuple[date, MeterUsage]]:
+    def _fetch_days(
+        self, start: date, end: date
+    ) -> list[tuple[date, MeterUsage]] | None:
         """Fetch the usage one day per request, with the day it was asked for.
 
         A line's label is a clock time with no date. Asking for one day at a
         time dates every line by its request, and stays under the ~743 lines
         Thames Water returns at most, which is under eight days for a meter
-        reporting every 15 minutes. A day that fails leaves the others.
+        reporting every 15 minutes.
+
+        The running total is carried through every day fetched, so a day
+        missing from the middle would leave the days after it a day's usage
+        short of the rows stored for it. A day that fails twice therefore
+        fails the whole window, to be fetched again next time; a day with no
+        lines yet is only one Thames Water has not published.
         """
         days: list[tuple[date, MeterUsage]] = []
         day = start
         while day <= end:
-            try:
-                usage = self._client.get_meter_usage(
-                    self._meter_id, day, day, granularity="H"
-                )
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to fetch meter usage for %s from Thames Water", day
-                )
-            else:
-                _LOGGER.debug("%s: %d lines", day, len(usage.Lines))
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _log_raw_lines(day, usage.Lines)
-                days.append((day, usage))
+            for attempt in (1, 2):
+                try:
+                    usage = self._client.get_meter_usage(
+                        self._meter_id, day, day, granularity="H"
+                    )
+                except Exception:
+                    if attempt == 2:
+                        _LOGGER.exception(
+                            "Failed to fetch meter usage for %s from Thames "
+                            "Water, so none from %s to %s is written",
+                            day,
+                            start,
+                            end,
+                        )
+                        return None
+                else:
+                    break
+            _LOGGER.debug("%s: %d lines", day, len(usage.Lines))
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _log_raw_lines(day, usage.Lines)
+            days.append((day, usage))
             day += timedelta(days=1)
         return days
 

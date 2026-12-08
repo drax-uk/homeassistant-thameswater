@@ -870,15 +870,14 @@ class TestUpdate:
         }
 
     async def test_each_day_is_asked_for_on_its_own_and_dated_by_it(self) -> None:
-        """A failing day costs only itself; the others land on their own day."""
         coordinator = _make_coordinator()
-        first, failing, last = (DAY + timedelta(days=offset) for offset in range(3))
+        first, empty, last = (DAY + timedelta(days=offset) for offset in range(3))
         litres = {first: 5.0, last: 7.0}
 
         def get_meter_usage(meter, start, end, granularity):
             assert start == end
-            if start == failing:
-                raise OSError("connection reset")
+            if start == empty:
+                return _make_meter_usage([])
             return _make_meter_usage(
                 _quarter_day(
                     [litres[start] if index == 40 else 0.0 for index in range(96)]
@@ -891,16 +890,54 @@ class TestUpdate:
 
         assert [call.args[1] for call in client.get_meter_usage.call_args_list] == [
             first,
-            failing,
+            empty,
             last,
         ]
-        assert [day for day, _ in fetched] == [first, last]
         stats = _generate_hourly_statistics(fetched)
         assert {row["start"]: row["state"] for row in stats if row["state"]} == {
             _at(10, first): 5.0,
             _at(10, last): 7.0,
         }
         assert stats[-1]["sum"] == 12.0
+
+    async def test_a_day_that_fails_twice_writes_nothing_that_refresh(self) -> None:
+        """Carrying the total past a missing day would drop a day's usage."""
+        coordinator = _make_coordinator()
+        failing = DAY + timedelta(days=1)
+
+        def get_meter_usage(meter, start, end, granularity):
+            if start == failing:
+                raise OSError("connection reset")
+            return _make_meter_usage(_quarter_day([1.0] * 96))
+
+        with (
+            patch.object(coordinator, "_client") as client,
+            patch.object(
+                coordinator, "_async_resume_point", return_value=(DAY, 0.0)
+            ),
+            patch.object(coordinator, "_inject_statistics") as inject,
+        ):
+            client.get_meter_usage.side_effect = get_meter_usage
+            await coordinator._async_update_data()
+
+        failed = [c for c in client.get_meter_usage.call_args_list if c.args[1] == failing]
+        assert len(failed) == 2
+        inject.assert_not_called()
+
+    async def test_a_day_that_fails_once_is_asked_for_again(self) -> None:
+        coordinator = _make_coordinator()
+        answers = iter([OSError("connection reset")])
+
+        def get_meter_usage(meter, start, end, granularity):
+            if (error := next(answers, None)) is not None:
+                raise error
+            return _make_meter_usage(_quarter_day([1.0] * 96))
+
+        with patch.object(coordinator, "_client") as client:
+            client.get_meter_usage.side_effect = get_meter_usage
+            fetched, _ = coordinator._fetch(DAY, DAY)
+
+        assert [day for day, _ in fetched] == [DAY]
 
     async def test_a_refresh_with_nothing_new_keeps_the_last_reading(self) -> None:
         coordinator = _make_coordinator()
