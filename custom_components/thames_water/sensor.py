@@ -281,11 +281,17 @@ def _price_readings(
     priced_through: datetime | None,
     running_total: float,
 ) -> list[StatisticData]:
-    """Price the readings inside the tariff's charging year at its unit rate.
+    """Price the readings inside the tariff's charging year.
 
-    Readings up to ``priced_through`` are skipped, since cost is a running total.
+    Each hour costs its litres at the unit rate plus an hour's share of the
+    fixed water and wastewater charges, so the statistic adds up to what the
+    bill charges. Readings up to ``priced_through`` are skipped, since cost is
+    a running total.
     """
     lapses = _lapse_date(tariff.effective_date)
+    fixed_per_hour = (
+        tariff.water_fixed_per_year + tariff.wastewater_fixed_per_year
+    ) / (365 * 24)
     rows: list[StatisticData] = []
     for reading in consumption:
         if priced_through is not None and reading["start"] <= priced_through:
@@ -293,7 +299,7 @@ def _price_readings(
         day = reading["start"].astimezone(LONDON_TZ).date()
         if not tariff.effective_date <= day < lapses:
             continue
-        cost = reading["state"] * tariff.unit_rate_per_litre
+        cost = reading["state"] * tariff.unit_rate_per_litre + fixed_per_hour
         running_total += cost
         rows.append(
             StatisticData(
