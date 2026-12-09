@@ -326,6 +326,16 @@ def test_an_absent_default_account_claim_falls_back_too(
     assert client.account_number == 555
 
 
+def test_digits_int_cannot_read_are_skipped_in_the_available_accounts(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    signed_in_with_claims({DEFAULT_ACCOUNT_CLAIM: "", AVAILABLE_ACCOUNTS_CLAIM: "²,555"})
+
+    client = ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+    assert client.account_number == 555
+
+
 def test_a_value_error_before_the_token_is_not_mistaken_for_a_blank_claim(
     signed_in_with_claims: Callable[[dict[str, str]], list[int]],
 ) -> None:
@@ -412,8 +422,9 @@ async def test_an_entered_account_number_is_passed_to_the_sign_in(
     assert authenticate.call_args.kwargs == {"account_number": 900012345678}
 
 
+@pytest.mark.parametrize("entered", ["90001-234", "9000²"])
 async def test_a_non_numeric_account_number_is_rejected_on_the_form(
-    hass: HomeAssistant,
+    hass: HomeAssistant, entered: str
 ) -> None:
     flow_id = await _start(hass)
     with patch(
@@ -421,7 +432,7 @@ async def test_a_non_numeric_account_number_is_rejected_on_the_form(
         "ThamesWaterConfigFlow._authenticate",
     ) as authenticate:
         result = await hass.config_entries.flow.async_configure(
-            flow_id, {**CREDENTIALS, "account_number": "90001-234"}
+            flow_id, {**CREDENTIALS, "account_number": entered}
         )
 
     assert result["errors"] == {"account_number": "invalid_account_number"}

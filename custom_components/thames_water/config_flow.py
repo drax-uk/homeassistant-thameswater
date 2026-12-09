@@ -42,7 +42,7 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._credentials = user_input
             account_number = (user_input.get("account_number") or "").strip()
-            if account_number and not account_number.isdigit():
+            if account_number and not account_number.isdecimal():
                 errors["account_number"] = "invalid_account_number"
             else:
                 try:
@@ -289,4 +289,4 @@ def _parse_accounts(raw: object) -> list[int]:
     """Return the account numbers in a comma-separated claim, skipping junk."""
     if not isinstance(raw, str):
         return []
-    return [int(part) for part in raw.split(",") if part.strip().isdigit()]
+    return [int(part) for part in raw.split(",") if part.strip().isdecimal()]
